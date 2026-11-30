@@ -27,7 +27,9 @@ START_BALANCE = 1000
 BONUS_AMOUNT = 500
 BET_OPTIONS = [10, 50, 100, 500]
 FRAME_DELAY = 0.2   # смена смайликов каждые 0.2 сек
-FRAMES = 12         # ~2.4 сек вращения
+FRAMES = 12         # ~2.4 сек вращения (личка)
+FRAMES_GROUP = 5          # в группах Telegram жёстко режет частоту правок,
+FRAME_DELAY_GROUP = 0.7   # поэтому там кадров меньше и они реже
 TOP_SIZE = 10
 
 RED, BLACK, GREEN = "🔴", "\u26ab", "🟢"
@@ -124,13 +126,19 @@ def reel_text(strip: list[str], header: str) -> str:
     return f"{header}\n\n{' '.join(strip)}\n{'  ' * (len(strip) // 2)}🔼"
 
 
-async def safe_edit(msg: Message, text: str, kb=None):
-    try:
-        await msg.edit_text(text, reply_markup=kb)
-    except TelegramRetryAfter as e:
-        await asyncio.sleep(e.retry_after)
-    except TelegramBadRequest:
-        pass
+async def safe_edit(msg: Message, text: str, kb=None, final: bool = False) -> bool:
+    """False = Telegram включил флуд-лимит и кадр не показан."""
+    for _ in range(3 if final else 1):
+        try:
+            await msg.edit_text(text, reply_markup=kb)
+            return True
+        except TelegramRetryAfter as e:
+            if not final:
+                return False           # промежуточный кадр не стоит ожидания
+            await asyncio.sleep(min(e.retry_after, 30) + 0.5)
+        except TelegramBadRequest:
+            return True
+    return False
 
 
 async def check_owner(call: CallbackQuery, owner: int) -> bool:
@@ -335,21 +343,23 @@ async def do_spin(call: CallbackQuery):
     await call.answer()
 
     try:
-        # ставка списывается сразу (дельтой, чтобы не затереть выдачу от админа)
-        add_balance(uid, -bet)
-
         # результат из криптографического источника ОС (5/11 красное, 5/11 чёрное, 1/11 зелёное)
         result = rng.choice(POOL)
 
-        # анимация: смайлики меняются местами каждые 0.2 сек
+        in_private = call.message.chat.type == "private"
+        frames, delay = (FRAMES, FRAME_DELAY) if in_private else (FRAMES_GROUP, FRAME_DELAY_GROUP)
+
+        # анимация: смайлики меняются местами
         strip = POOL.copy()
-        for _ in range(FRAMES):
+        for _ in range(frames):
             rng.shuffle(strip)
-            await safe_edit(
+            shown = await safe_edit(
                 call.message,
                 reel_text(strip, f"🎰 {call.from_user.first_name}: ставка {bet} на {choice}"),
             )
-            await asyncio.sleep(FRAME_DELAY)
+            if not shown:      # флуд-лимит: прекращаем анимацию и сразу показываем итог
+                break
+            await asyncio.sleep(delay)
 
         # финальный кадр: под стрелкой (центр) - выпавший результат
         rng.shuffle(strip)
@@ -357,15 +367,16 @@ async def do_spin(call: CallbackQuery):
         idx = strip.index(result)
         strip[center], strip[idx] = strip[idx], strip[center]
 
+        # баланс меняется только сейчас: если бот перезапустится посреди спина, ставка не пропадёт
         if result == choice:
             prize = bet * MULT[result]
-            new_balance = add_balance(uid, prize)
+            new_balance = add_balance(uid, prize - bet)
             outcome = (
                 f"✅ {call.from_user.first_name}, победа! Выпало {result}\n"
                 f"🏆 Ставка x{MULT[result]}: +{prize} (чистыми +{prize - bet})"
             )
         else:
-            new_balance = get_user(uid)[0]
+            new_balance = add_balance(uid, -bet)
             outcome = f"❌ Выпало {result}. Ставка {bet} сгорела 🔥"
 
         next_bet = min(bet, new_balance) if new_balance > 0 else bet
@@ -378,6 +389,7 @@ async def do_spin(call: CallbackQuery):
             call.message,
             reel_text(strip, outcome) + f"\n\n💰 Баланс: {new_balance}",
             kb,
+            final=True,
         )
     finally:
         spinning_users.discard(uid)
@@ -430,3 +442,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+    
