@@ -1,7 +1,10 @@
 import asyncio
+import logging
 import os
 import secrets
 import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
@@ -31,6 +34,13 @@ FRAMES = 12         # ~2.4 сек вращения (личка)
 FRAMES_GROUP = 5          # в группах Telegram жёстко режет частоту правок,
 FRAME_DELAY_GROUP = 0.7   # поэтому там кадров меньше и они реже
 TOP_SIZE = 10
+TZ_OFFSET = int(os.getenv("TZ_OFFSET", "4"))   # часовой пояс для логов (UTC+4 по умолчанию)
+
+# Магазин: ключ -> (смайлик, название, цена)
+SHOP = {
+    "bear": ("🧸", "Мишка", 5000),
+    "heart": ("❤️", "Сердечко", 5000),
+}
 
 RED, BLACK, GREEN = "🔴", "\u26ab", "🟢"
 POOL = [RED] * 5 + [BLACK] * 5 + [GREEN]          # 5 + 5 + 1
@@ -49,6 +59,43 @@ for col in ("name TEXT", "username TEXT"):   # миграция для стар�
     except sqlite3.OperationalError:
         pass
 db.commit()
+
+
+db.execute(
+    "CREATE TABLE IF NOT EXISTS logs ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, uid INTEGER, name TEXT, "
+    "action TEXT, details TEXT)"
+)
+db.execute(
+    "CREATE TABLE IF NOT EXISTS inventory ("
+    "uid INTEGER, item TEXT, qty INTEGER, PRIMARY KEY (uid, item))"
+)
+db.commit()
+
+
+def log_event(uid: int, name, action: str, details: str = ""):
+    """Пишем событие в базу (для /logs у владельца) и в консоль Render."""
+    db.execute(
+        "INSERT INTO logs (ts, uid, name, action, details) VALUES (?,?,?,?,?)",
+        (int(time.time()), uid, name, action, details),
+    )
+    db.commit()
+    logging.info("[%s] %s (%s): %s", action, name, uid, details)
+
+
+def add_item(uid: int, item: str):
+    db.execute(
+        "INSERT INTO inventory (uid, item, qty) VALUES (?,?,1) "
+        "ON CONFLICT(uid, item) DO UPDATE SET qty = qty + 1",
+        (uid, item),
+    )
+    db.commit()
+
+
+def get_inventory(uid: int):
+    return db.execute(
+        "SELECT item, qty FROM inventory WHERE uid=? AND qty>0", (uid,)
+    ).fetchall()
 
 
 def get_user(uid: int):
@@ -193,6 +240,7 @@ async def cmd_bonus(message: Message):
         await message.answer("Бонус доступен, только когда баллы закончились 😉")
         return
     set_balance(message.from_user.id, BONUS_AMOUNT)
+    log_event(message.from_user.id, message.from_user.full_name, "bonus", f"+{BONUS_AMOUNT}")
     await message.answer(f"🎁 Вам начислено {BONUS_AMOUNT} баллов! Жмите /spin")
 
 
@@ -270,6 +318,10 @@ async def cmd_give(message: Message):
         return
     target_id, target_name, amount = parsed
     new_balance = add_balance(target_id, amount)
+    log_event(
+        message.from_user.id, message.from_user.full_name, "give",
+        f"+{amount} -> {display_name(target_id, target_name)} ({target_id}), баланс {new_balance}",
+    )
     await message.answer(
         f"🎁 Админ выдал {amount} фишек игроку {display_name(target_id, target_name)}\n"
         f"💰 Новый баланс: {new_balance}"
@@ -287,10 +339,144 @@ async def cmd_take(message: Message):
         return
     target_id, target_name, amount = parsed
     new_balance = add_balance(target_id, -amount)
+    log_event(
+        message.from_user.id, message.from_user.full_name, "take",
+        f"-{amount} <- {display_name(target_id, target_name)} ({target_id}), баланс {new_balance}",
+    )
     await message.answer(
         f"➖ Админ забрал {amount} фишек у игрока {display_name(target_id, target_name)}\n"
         f"💰 Новый баланс: {new_balance}"
     )
+
+
+# ----- логи (только владелец/админы) -----
+@dp.message(Command("logs"))
+async def cmd_logs(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        await message.answer("⛔ Команда только для владельца бота.")
+        return
+
+    limit, target = 15, None
+    for arg in (message.text or "").split()[1:]:
+        if arg.startswith("@"):
+            row = db.execute("SELECT id FROM users WHERE username=?", (arg[1:].lower(),)).fetchone()
+            if row is None:
+                await message.answer("Игрок с таким username не найден.")
+                return
+            target = row[0]
+        elif arg.lstrip("-").isdigit():
+            if len(arg) <= 3:
+                limit = max(1, min(int(arg), 40))
+            else:
+                target = int(arg)
+
+    if target is None:
+        rows = db.execute(
+            "SELECT ts, name, action, details FROM logs ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT ts, name, action, details FROM logs WHERE uid=? OR details LIKE ? "
+            "ORDER BY id DESC LIMIT ?",
+            (target, f"%({target})%", limit),
+        ).fetchall()
+
+    if not rows:
+        await message.answer("Логов пока нет.")
+        return
+
+    tz = timezone(timedelta(hours=TZ_OFFSET))
+    lines = [f"📜 Последние события (UTC{TZ_OFFSET:+d}):\n"]
+    for ts, name, action, details in rows:
+        t = datetime.fromtimestamp(ts, tz).strftime("%d.%m %H:%M:%S")
+        lines.append(f"{t} | {(name or '?')[:15]} | {action}\n   {details}")
+    text = "\n".join(lines)
+    await message.answer(text[:4000])
+
+
+# ----- магазин и инвентарь -----
+def shop_text(balance: int) -> str:
+    lots = "\n".join(f"{e} {n} — {price}" for e, n, price in SHOP.values())
+    return f"🛒 Магазин\n\n💰 Баланс: {balance}\n\n{lots}\n\nВыберите лот:"
+
+
+def shop_kb(owner: int) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=f"{e} {n} — {price}", callback_data=f"shop:buy:{key}:{owner}")]
+        for key, (e, n, price) in SHOP.items()
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(Command("shop"))
+async def cmd_shop(message: Message):
+    uid = message.from_user.id
+    balance, _ = get_user(uid)
+    await message.answer(shop_text(balance), reply_markup=shop_kb(uid))
+
+
+@dp.message(Command("inv"))
+async def cmd_inv(message: Message):
+    items = get_inventory(message.from_user.id)
+    if not items:
+        await message.answer("🎒 Ваш инвентарь пуст. Загляните в /shop")
+        return
+    lines = [f"{SHOP[k][0]} {SHOP[k][1]} ×{q}" for k, q in items if k in SHOP]
+    await message.answer(f"🎒 Инвентарь {message.from_user.first_name}:\n\n" + "\n".join(lines))
+
+
+@dp.callback_query(F.data.startswith("shop:"))
+async def shop_actions(call: CallbackQuery):
+    parts = call.data.split(":")          # shop:<действие>[:<лот>]:<владелец>
+    if not await check_owner(call, int(parts[-1])):
+        return
+    uid = call.from_user.id
+    action = parts[1]
+    balance, _ = get_user(uid)
+
+    if action == "back":
+        await safe_edit(call.message, shop_text(balance), shop_kb(uid), final=True)
+        await call.answer()
+        return
+
+    key = parts[2]
+    if key not in SHOP:
+        await call.answer("Лот не найден", show_alert=True)
+        return
+    emoji, name, price = SHOP[key]
+
+    if action == "buy":     # экран подтверждения
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="✅ Купить", callback_data=f"shop:ok:{key}:{uid}"),
+            InlineKeyboardButton(text="❌ Назад", callback_data=f"shop:back:{uid}"),
+        ]])
+        await safe_edit(
+            call.message,
+            f"Купить {emoji} {name} за {price}?\n\n💰 Ваш баланс: {balance}",
+            kb, final=True,
+        )
+        await call.answer()
+        return
+
+    if action == "ok":      # покупка
+        if uid in spinning_users:
+            await call.answer("Дождитесь конца вращения барабана ⏳", show_alert=True)
+            return
+        if balance < price:
+            await call.answer(f"Не хватает {price - balance} фишек", show_alert=True)
+            return
+        new_balance = add_balance(uid, -price)
+        add_item(uid, key)
+        log_event(uid, call.from_user.full_name, "buy", f"{emoji} {name} за {price}, баланс {new_balance}")
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🛒 В магазин", callback_data=f"shop:back:{uid}"),
+        ]])
+        await safe_edit(
+            call.message,
+            f"✅ Покупка совершена: {emoji} {name}\n💰 Баланс: {new_balance}\n\nИнвентарь: /inv",
+            kb, final=True,
+        )
+        await call.answer("Готово!")
 
 
 # ----- кнопки игры -----
@@ -371,75 +557,13 @@ async def do_spin(call: CallbackQuery):
         if result == choice:
             prize = bet * MULT[result]
             new_balance = add_balance(uid, prize - bet)
+            log_event(uid, call.from_user.full_name, "spin",
+                      f"ставка {bet} на {choice} -> {result} WIN +{prize - bet}, баланс {new_balance}")
             outcome = (
                 f"✅ {call.from_user.first_name}, победа! Выпало {result}\n"
                 f"🏆 Ставка x{MULT[result]}: +{prize} (чистыми +{prize - bet})"
             )
         else:
             new_balance = add_balance(uid, -bet)
-            outcome = f"❌ Выпало {result}. Ставка {bet} сгорела 🔥"
-
-        next_bet = min(bet, new_balance) if new_balance > 0 else bet
-        set_bet(uid, next_bet)
-
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="🔁 Ещё раз", callback_data=f"again:{uid}")]]
-        )
-        await safe_edit(
-            call.message,
-            reel_text(strip, outcome) + f"\n\n💰 Баланс: {new_balance}",
-            kb,
-            final=True,
-        )
-    finally:
-        spinning_users.discard(uid)
-        spinning_chats.discard(chat_id)
-
-
-@dp.callback_query(F.data.startswith("again:"))
-async def again(call: CallbackQuery):
-    owner = int(call.data.split(":")[1])
-    if not await check_owner(call, owner):
-        return
-    uid = call.from_user.id
-    balance, bet = get_user(uid)
-    if balance < BET_OPTIONS[0]:
-        await safe_edit(call.message, "💸 Баллы закончились! Получите бонус: /bonus")
-        await call.answer()
-        return
-    bet = min(bet, balance)
-    set_bet(uid, bet)
-    await safe_edit(
-        call.message,
-        menu_text(call.from_user.first_name, balance, bet),
-        menu_kb(bet, balance, uid),
-    )
-    await call.answer()
-
-
-async def main():
-    if not ADMIN_IDS:
-        print("⚠️ ADMIN_IDS не задан: /give и /take никому не доступны. Узнайте ID через /myid.")
-    bot = Bot(BOT_TOKEN)
-    await bot.set_my_commands(
-        [
-            BotCommand(command="spin", description="Крутить барабан"),
-            BotCommand(command="balance", description="Мой баланс"),
-            BotCommand(command="top", description="Топ по балансу"),
-            BotCommand(command="bonus", description="Бонус, если баллы закончились"),
-            BotCommand(command="myid", description="Узнать свой Telegram ID"),
-        ]
-    )
-    # мини-веб-сервер: Render (Web Service) требует открытый порт, UptimeRobot пингует его
-    app = web.Application()
-    app.add_routes([web.get("/", lambda r: web.Response(text="Spin bot is alive 🎰"))])
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
-
-    await dp.start_polling(bot)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-    
+            log_event(uid, call.from_user.full_name, "spin",
+                      f"ставка {bet} на {choice} -> {result} LOSE -{bet}, б
